@@ -46,6 +46,32 @@ def test_window_skips_incomplete_sessions(minutely):
     assert len(features.window_dataset(half_day).X) == 5 * 5
 
 
+def test_direction_label_is_the_next_close_and_features_do_not_see_it(long_hourly):
+    aaa = long_hourly[long_hourly["ticker"] == "AAA"]
+    ds = features.direction_dataset(aaa)
+    close = aaa["Close"]
+    for i in (0, len(ds.y) // 2, len(ds.y) - 1):
+        t = ds.meta["time"][i]
+        assert ds.y[i] == int(close[t + pd.Timedelta(hours=1)] > close[t])
+    assert ds.meta["time"].dt.strftime("%H:%M").max() == "14:30"
+
+    # changing every bar after a row must leave that row's features untouched
+    t = ds.meta["time"][len(ds.y) // 2]
+    tampered = aaa.copy()
+    tampered.loc[tampered.index > t, ["Open", "High", "Low", "Close"]] *= 1.5
+    again = features.direction_dataset(tampered)
+    j = again.meta.index[again.meta["time"] == t][0]
+    pd.testing.assert_series_equal(ds.X.iloc[len(ds.y) // 2], again.X.iloc[j], check_names=False)
+
+
+def test_direction_run_end_to_end(long_hourly):
+    parser = cli.build_parser()
+    for kind in ("linear", "xgb"):
+        args = parser.parse_args(["direction", "--tickers", "AAA", "BBB", "--model", kind])
+        _, metrics = cli.run(args, long_hourly)
+        assert 0 <= metrics["accuracy"] <= 1 and 0 <= metrics["auc"] <= 1
+
+
 def test_split_is_chronological(hourly):
     ds = features.next_bar_dataset(hourly)
     train, test = model.chronological_split(ds, 0.25)

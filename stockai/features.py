@@ -17,8 +17,11 @@ SESSION_MINUTES = 390  # 09:30-16:00
 @dataclass
 class Dataset:
     X: pd.DataFrame
-    y: pd.Series  # target price / ref_price - 1
-    meta: pd.DataFrame  # time, ticker, ref_price, target_price
+    y: pd.Series
+    meta: pd.DataFrame  # time, ticker, plus what evaluation needs (see below)
+    # "price": y is target_price / ref_price - 1; meta has ref_price, target_price
+    # "direction": y is 1 if the next bar closes higher, else 0
+    kind: str = "price"
 
 
 def next_bar_dataset(data, target="High", one_hot=False):
@@ -86,6 +89,80 @@ def window_dataset(data, window=60, horizon=60, one_hot=False):
     frame = pd.DataFrame(rows).set_index("time")
     frame.columns = frame.columns.astype(str)
     return _finish([frame], one_hot)
+
+
+def direction_dataset(data, one_hot=False, lookback_days=20):
+    """Hourly bars; predict whether the next bar closes above this one.
+
+    Every feature describes the bar that just closed or the path up to it;
+    the label looks one bar ahead within the same session.
+    """
+    parts = []
+    for ticker, g in data.groupby("ticker"):
+        g = g.sort_index().dropna()
+        day = g.index.normalize()
+        o, h, l, c, v = (g[k] for k in ["Open", "High", "Low", "Close", "Volume"])
+        slot = pd.Series(((g.index.hour - 9) * 60 + g.index.minute - 30) // 60, index=g.index)
+        span = (h - l).replace(0, np.nan)
+        ret = c.pct_change() * 100  # close-to-close, in percent
+        rng = (h - l) / c * 100
+
+        def usual(series):  # typical value for this hour, from earlier days only
+            return series.groupby(slot).transform(
+                lambda x: x.shift(1).rolling(lookback_days, min_periods=5).mean()
+            )
+
+        day_open = o.groupby(day).transform("first")
+        day_high = h.groupby(day).cummax()
+        day_low = l.groupby(day).cummin()
+        day_span = (day_high - day_low).replace(0, np.nan)
+        prev_day_close = c.groupby(day).last().shift(1).reindex(day).to_numpy()
+
+        X = pd.DataFrame(
+            {
+                # the bar itself
+                "bar_return": (c / o - 1) * 100,
+                "open_vs_close": (o / c - 1) * 100,
+                "high_vs_close": (h / c - 1) * 100,
+                "low_vs_close": (l / c - 1) * 100,
+                "range": rng,
+                "close_in_range": (c - l) / span,
+                "upper_wick": (h - np.maximum(o, c)) / span,
+                "lower_wick": (np.minimum(o, c) - l) / span,
+                "body_share": (c - o).abs() / span,
+                "volume_vs_usual": v / usual(v),
+                "range_vs_usual": rng / usual(rng),
+                # recent path
+                "return": ret,
+                "return_lag1": ret.shift(1),
+                "return_lag2": ret.shift(2),
+                "return_day": c.pct_change(7) * 100,
+                "return_week": c.pct_change(35) * 100,
+                "vs_avg_day": (c / c.rolling(7).mean() - 1) * 100,
+                "vs_avg_week": (c / c.rolling(35).mean() - 1) * 100,
+                "volatility_day": ret.rolling(7).std(),
+                "up_bars_day": (ret > 0).rolling(7).mean(),
+                # today so far
+                "return_today": (c / day_open - 1) * 100,
+                "overnight_gap": (day_open / prev_day_close - 1) * 100,
+                "pos_in_day_range": (c - day_low) / day_span,
+                # calendar
+                "hour_slot": slot,
+                "weekday": g.index.dayofweek,
+            }
+        )
+        next_close = c.groupby(day).shift(-1)
+        X["ticker"] = ticker
+        X["target"] = (next_close > c).astype(float).where(next_close.notna())
+        parts.append(X.dropna())
+
+    frame = pd.concat(parts).sort_index(kind="stable")
+    meta = frame[["ticker"]].reset_index(names="time")
+    y = frame["target"].astype(int).reset_index(drop=True).rename("next_bar_up")
+    X = frame.drop(columns=["ticker", "target"]).reset_index(drop=True)
+    if one_hot:
+        X = pd.concat([X, pd.get_dummies(meta["ticker"], prefix="ticker", dtype=float)], axis=1)
+    return Dataset(X, y, meta, kind="direction")
 
 
 def _finish(parts, one_hot):

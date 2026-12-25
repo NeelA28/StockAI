@@ -1,4 +1,4 @@
-"""Command line entry point: ``python -m stockai <next-bar|window> ...``."""
+"""Command line entry point: ``python -m stockai <direction|next-bar|window> ...``."""
 import argparse
 
 from stockai import data, features, model
@@ -15,6 +15,8 @@ def build_parser():
     common.add_argument("--days-back", type=int, help="history to download (default: the most Yahoo allows)")
     common.add_argument("--plot", metavar="PATH", help="save an XGBoost feature-importance plot here")
 
+    sub.add_parser("direction", parents=[common], help="hourly bars: predict whether the next bar closes higher")
+
     nb = sub.add_parser("next-bar", parents=[common], help="hourly bars: predict a field of the next bar")
     nb.add_argument("--target", choices=["Open", "High", "Low", "Close"], default="High")
 
@@ -27,7 +29,11 @@ def build_parser():
 def run(args, bars=None):
     """Build the dataset for ``args``, fit, and return ``(model, metrics)``."""
     one_hot = len(args.tickers) > 1
-    if args.command == "next-bar":
+    if args.command == "direction":
+        if bars is None:
+            bars = data.download(args.tickers, "1h", args.days_back)
+        dataset = features.direction_dataset(bars, one_hot)
+    elif args.command == "next-bar":
         if bars is None:
             bars = data.download(args.tickers, "1h", args.days_back)
         dataset = features.next_bar_dataset(bars, args.target, one_hot)
@@ -43,9 +49,15 @@ def main(argv=None):
     fitted, m = run(args)
 
     print(f"rows: {m['train_rows']} train / {m['test_rows']} test (most recent)")
-    print(f"{'':10}{'MAE':>10}{'RMSE':>10}")
-    print(f"{'model':10}{m['mae']:>10.4f}{m['rmse']:>10.4f}")
-    print(f"{'naive':10}{m['naive_mae']:>10.4f}{m['naive_rmse']:>10.4f}")
+    if args.command == "direction":
+        print(f"next bar closed higher in {m['up_share']:.1%} of test rows")
+        print(f"{'model accuracy':28}{m['accuracy']:>8.1%}")
+        print(f"{'always guess one direction':28}{m['naive_accuracy']:>8.1%}")
+        print(f"{'AUC (0.5 = coin flip)':28}{m['auc']:>8.3f}")
+    else:
+        print(f"{'':10}{'MAE':>10}{'RMSE':>10}")
+        print(f"{'model':10}{m['mae']:>10.4f}{m['rmse']:>10.4f}")
+        print(f"{'naive':10}{m['naive_mae']:>10.4f}{m['naive_rmse']:>10.4f}")
 
     if args.plot:
         if args.model != "xgb":
