@@ -46,6 +46,20 @@ def test_window_skips_incomplete_sessions(minutely):
     assert len(features.window_dataset(half_day).X) == 5 * 5
 
 
+def test_range_target_and_baseline_use_the_right_bars(long_hourly):
+    aaa = long_hourly[long_hourly["ticker"] == "AAA"]
+    ds = features.range_dataset(aaa, lookback_days=20)
+    rng = (aaa["High"] - aaa["Low"]) / aaa["Close"] * 100
+    i = len(ds.meta) - 1  # last sample: features from the 14:30 bar of the last day
+    t = ds.meta["time"][i]
+    assert t.strftime("%H:%M") == "14:30"
+    nxt = t + pd.Timedelta(hours=1)
+    assert ds.y[i] == pytest.approx(rng[nxt])
+    same_hour_before = rng[(rng.index.time == nxt.time()) & (rng.index < nxt)]
+    assert ds.meta["baseline"][i] == pytest.approx(same_hour_before.tail(20).mean())
+    assert not ds.X.isna().any().any()
+
+
 def test_split_is_chronological(hourly):
     ds = features.next_bar_dataset(hourly)
     train, test = model.chronological_split(ds, 0.25)
@@ -54,13 +68,15 @@ def test_split_is_chronological(hourly):
 
 
 @pytest.mark.parametrize("kind", ["linear", "xgb"])
-def test_cli_run_end_to_end(hourly, minutely, kind):
+def test_cli_run_end_to_end(hourly, long_hourly, minutely, kind):
     parser = cli.build_parser()
     for argv, bars in (
         (["next-bar", "--tickers", "AAA", "BBB", "--model", kind], hourly),
+        (["range", "--tickers", "AAA", "BBB", "--model", kind], long_hourly),
         (["window", "--tickers", "AAA", "--model", kind], minutely),
     ):
-        _, metrics = cli.run(parser.parse_args(argv), bars)
+        _, metrics, preds = cli.run(parser.parse_args(argv), bars)
+        assert len(preds) == metrics["test_rows"]
         assert metrics["test_rows"] > 0
         assert np.isfinite(metrics["rmse"]) and np.isfinite(metrics["naive_rmse"])
 

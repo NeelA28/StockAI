@@ -41,23 +41,40 @@ def chronological_split(dataset, test_size=0.2):
 def train_and_evaluate(dataset, kind="xgb", test_size=0.2):
     """Fit on the early part of the data and score on the rest.
 
-    Returns ``(model, metrics)``. Errors are in price units, next to a naive
-    baseline that predicts "no change from the reference price".
+    Returns ``(model, metrics, predictions)``. For price datasets, errors are
+    in price units and the baseline is "no change from the reference price".
+    For range datasets, errors are in percentage points and the baseline is
+    the usual range for that hour of the day.
     """
+    import pandas as pd
+
     train, test = chronological_split(dataset, test_size)
     model = make_model(kind)
     model.fit(dataset.X[train], dataset.y[train])
 
     meta = dataset.meta[test]
-    actual = meta["target_price"]
-    predicted = meta["ref_price"] * (1 + model.predict(dataset.X[test]))
-    naive = meta["ref_price"]
+    raw = model.predict(dataset.X[test])
+    if dataset.kind == "range":
+        actual, predicted, baseline = dataset.y[test], raw, meta["baseline"]
+    else:
+        actual = meta["target_price"]
+        predicted = meta["ref_price"] * (1 + raw)
+        baseline = meta["ref_price"]
+    predictions = pd.DataFrame(
+        {
+            "time": meta["time"].to_numpy(),
+            "ticker": meta["ticker"].to_numpy(),
+            "actual": actual.to_numpy(),
+            "predicted": predicted,
+            "baseline": baseline.to_numpy(),
+        }
+    )
     metrics = {
         "train_rows": int(train.sum()),
         "test_rows": int(test.sum()),
         "mae": mean_absolute_error(actual, predicted),
         "rmse": mean_squared_error(actual, predicted) ** 0.5,
-        "naive_mae": mean_absolute_error(actual, naive),
-        "naive_rmse": mean_squared_error(actual, naive) ** 0.5,
+        "naive_mae": mean_absolute_error(actual, baseline),
+        "naive_rmse": mean_squared_error(actual, baseline) ** 0.5,
     }
-    return model, metrics
+    return model, metrics, predictions
