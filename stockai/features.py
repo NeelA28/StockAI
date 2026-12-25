@@ -1,9 +1,10 @@
 """Turn tidy OHLCV bars into supervised-learning datasets.
 
-All builders work in *relative* terms (fractions or percentages of a price
-known at prediction time), never raw price levels. That keeps tickers with
-different price levels comparable and lets tree models generalise to price
-levels they have not seen. ``meta`` carries what evaluation needs.
+Both builders work in *relative* terms: features and targets are expressed as
+a fractional change from a reference price known at prediction time. That
+keeps tickers with different price levels comparable and lets tree models
+generalise to price levels they have not seen. ``meta`` carries what is needed
+to turn predictions back into prices.
 """
 from dataclasses import dataclass
 
@@ -16,11 +17,8 @@ SESSION_MINUTES = 390  # 09:30-16:00
 @dataclass
 class Dataset:
     X: pd.DataFrame
-    y: pd.Series
-    meta: pd.DataFrame  # time, ticker, plus what evaluation needs (see below)
-    # "price": y is target_price / ref_price - 1; meta has ref_price, target_price
-    # "range": y is the next bar's range in percent; meta has baseline
-    kind: str = "price"
+    y: pd.Series  # target price / ref_price - 1
+    meta: pd.DataFrame  # time, ticker, ref_price, target_price
 
 
 def next_bar_dataset(data, target="High", one_hot=False):
@@ -90,68 +88,12 @@ def window_dataset(data, window=60, horizon=60, one_hot=False):
     return _finish([frame], one_hot)
 
 
-def range_dataset(data, one_hot=False, lookback_days=20):
-    """Hourly bars; predict the size of the next bar's move.
-
-    The target is the next bar's (High - Low) / Close in percent, within the
-    same session. ``meta.baseline`` is the average range of that same hour of
-    the day over the previous ``lookback_days`` sessions.
-    """
-    parts = []
-    for ticker, g in data.groupby("ticker"):
-        g = g.sort_index().dropna()
-        day = g.index.normalize()
-        minutes = (g.index.hour - 9) * 60 + g.index.minute - 30
-        slot = pd.Series(minutes // 60, index=g.index)
-        rng = (g["High"] - g["Low"]) / g["Close"] * 100
-
-        def usual(series):  # typical value for this hour, from earlier days only
-            return series.groupby(slot).transform(
-                lambda s: s.shift(1).rolling(lookback_days, min_periods=5).mean()
-            )
-
-        usual_range = usual(rng)
-        prev_close = g["Close"].groupby(day).last().shift(1)
-        first_open = g["Open"].groupby(day).first()
-        gap = ((first_open / prev_close - 1).abs() * 100).reindex(day).to_numpy()
-
-        X = pd.DataFrame(
-            {
-                "range": rng,
-                "range_lag1": rng.shift(1),
-                "range_lag2": rng.shift(2),
-                "range_mean_day": rng.rolling(7).mean(),
-                "range_mean_week": rng.rolling(35).mean(),
-                "range_vs_usual": rng / usual_range,
-                "abs_return": (g["Close"] / g["Open"] - 1).abs() * 100,
-                "volume_vs_usual": g["Volume"] / usual(g["Volume"]),
-                "overnight_gap": gap,
-                "hour_slot": slot,
-            }
-        )
-        X["usual_next_range"] = usual_range.groupby(day).shift(-1)
-        X["ticker"] = ticker
-        X["baseline"] = X["usual_next_range"]
-        X["target"] = rng.groupby(day).shift(-1)
-        parts.append(X.dropna())
-
-    frame = pd.concat(parts).sort_index(kind="stable")
-    meta = frame[["ticker", "baseline"]].reset_index(names="time")
-    y = frame["target"].reset_index(drop=True).rename("next_range_pct")
-    X = frame.drop(columns=["ticker", "baseline", "target"]).reset_index(drop=True)
-    return Dataset(_one_hot(X, meta, one_hot), y, meta, kind="range")
-
-
-def _one_hot(X, meta, one_hot):
-    if not one_hot:
-        return X
-    dummies = pd.get_dummies(meta["ticker"], prefix="ticker", dtype=float)
-    return pd.concat([X, dummies], axis=1)
-
-
 def _finish(parts, one_hot):
     frame = pd.concat(parts).sort_index(kind="stable")
     meta = frame[["ticker", "ref_price", "target_price"]].reset_index(names="time")
     X = frame.drop(columns=["ticker", "ref_price", "target_price"]).reset_index(drop=True)
+    if one_hot:
+        dummies = pd.get_dummies(meta["ticker"], prefix="ticker", dtype=float)
+        X = pd.concat([X, dummies], axis=1)
     y = (meta["target_price"] / meta["ref_price"] - 1).rename("target_return")
-    return Dataset(_one_hot(X, meta, one_hot), y, meta)
+    return Dataset(X, y, meta)

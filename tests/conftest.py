@@ -35,10 +35,3 @@ def hourly():
 @pytest.fixture
 def minutely():
     return make_bars("AAA", "1min")
-
-
-@pytest.fixture
-def long_hourly():
-    return pd.concat(
-        [make_bars("AAA", "1h", days=40), make_bars("BBB", "1h", days=40, base=400, seed=1)]
-    ).sort_index(kind="stable")
